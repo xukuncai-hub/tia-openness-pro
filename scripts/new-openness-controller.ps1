@@ -265,19 +265,27 @@ namespace TiaOpennessController
             {
                 if (!string.IsNullOrWhiteSpace(options.ProjectPath))
                 {
+                    string targetProjectFull = Path.GetFullPath(options.ProjectPath);
                     foreach (TiaPortalProcess proc in TiaPortal.GetProcesses())
                     {
-                        if (proc.ProjectPath != null &&
-                            string.Equals(Path.GetFullPath(proc.ProjectPath.FullName), Path.GetFullPath(options.ProjectPath), StringComparison.OrdinalIgnoreCase))
+                        try
                         {
-                            Console.WriteLine("Found running TIA Portal with target project (PID " + proc.Id + "), attaching...");
-                            tiaPortal = proc.Attach();
-                            attached = true;
-                            if (tiaPortal.Projects.Count > 0)
+                            if (proc.ProjectPath != null &&
+                                string.Equals(Path.GetFullPath(proc.ProjectPath.FullName), targetProjectFull, StringComparison.OrdinalIgnoreCase))
                             {
-                                project = tiaPortal.Projects[0];
+                                Console.WriteLine("Found running TIA Portal with target project (PID " + proc.Id + "), attaching...");
+                                tiaPortal = proc.Attach();
+                                attached = true;
+                                if (tiaPortal.Projects.Count > 0)
+                                {
+                                    project = tiaPortal.Projects[0];
+                                }
+                                break;
                             }
-                            break;
+                        }
+                        catch (Exception ex)
+                        {
+                            Console.WriteLine($"Warning: skipped TIA Portal process PID {proc.Id}: {ex.Message}");
                         }
                     }
                 }
@@ -303,55 +311,61 @@ namespace TiaOpennessController
                 Console.WriteLine("Active project: " + project.Name);
                 List<PlcSoftware> plcs = FindPlcSoftwares(project);
 
+                bool hasMutations = options.DeleteBlocks.Count > 0 ||
+                                    !string.IsNullOrWhiteSpace(options.ImportDir) ||
+                                    !string.IsNullOrWhiteSpace(options.ImportXmlDir) ||
+                                    !string.IsNullOrWhiteSpace(options.ImportXml);
+
                 if (options.Inspect)
                 {
                     InspectProject(plcs, options.ExportDir);
                 }
 
+                PlcSoftware targetPlc = hasMutations ? SelectTargetPlc(plcs, options.PlcName) : null;
+
                 if (options.DeleteBlocks.Count > 0)
                 {
-                    if (plcs.Count == 0) throw new InvalidOperationException("No PlcSoftware found in project.");
-                    PlcSoftware plc = plcs[0];
                     foreach (string blockName in options.DeleteBlocks)
                     {
-                        PlcBlock existing = plc.BlockGroup.Blocks.Find(blockName);
+                        PlcBlock existing = FindBlockRecursive(targetPlc.BlockGroup, blockName);
                         if (existing != null)
                         {
                             existing.Delete();
                             Console.WriteLine("Deleted existing block: " + blockName);
+                        }
+                        else
+                        {
+                            Console.WriteLine("Block not found for delete: " + blockName);
                         }
                     }
                 }
 
                 if (!string.IsNullOrWhiteSpace(options.ImportDir))
                 {
-                    if (plcs.Count == 0) throw new InvalidOperationException("No PlcSoftware found in project.");
-                    ImportSources(plcs[0], options.ImportDir);
+                    ImportSources(targetPlc, options.ImportDir);
                 }
 
                 if (!string.IsNullOrWhiteSpace(options.ImportXmlDir))
                 {
-                    if (plcs.Count == 0) throw new InvalidOperationException("No PlcSoftware found in project.");
-                    PlcSoftware plc = plcs[0];
                     string[] xmlFiles = Directory.GetFiles(options.ImportXmlDir, "*.xml");
                     Array.Sort(xmlFiles, StringComparer.OrdinalIgnoreCase);
                     foreach (string xf in xmlFiles)
                     {
-                        plc.BlockGroup.Blocks.Import(new FileInfo(xf), ImportOptions.Override);
-                        Console.WriteLine("Imported XML block: " + xf);
+                        ImportXmlBlock(targetPlc, xf, options.ReplaceLanguage);
                     }
                 }
 
                 if (!string.IsNullOrWhiteSpace(options.ImportXml))
                 {
-                    if (plcs.Count == 0) throw new InvalidOperationException("No PlcSoftware found in project.");
-                    plcs[0].BlockGroup.Blocks.Import(new FileInfo(options.ImportXml), ImportOptions.Override);
-                    Console.WriteLine("Imported XML block: " + options.ImportXml);
+                    ImportXmlBlock(targetPlc, options.ImportXml, options.ReplaceLanguage);
                 }
 
                 if (options.Compile)
                 {
-                    foreach (PlcSoftware plc in plcs)
+                    List<PlcSoftware> compileTargets = !string.IsNullOrWhiteSpace(options.PlcName)
+                        ? new List<PlcSoftware> { SelectTargetPlc(plcs, options.PlcName) }
+                        : plcs;
+                    foreach (PlcSoftware plc in compileTargets)
                     {
                         if (!CompilePlc(plc)) exitCode = 2;
                     }
@@ -359,21 +373,25 @@ namespace TiaOpennessController
 
                 if (!options.DryRun)
                 {
-                    project.Save();
-                    Console.WriteLine("Project saved.");
-
-                    if (!string.IsNullOrWhiteSpace(options.ImportDir) || !string.IsNullOrWhiteSpace(options.ImportXml) || !string.IsNullOrWhiteSpace(options.ImportXmlDir))
+                    if (exitCode != 0 && !options.SaveOnError)
                     {
-                        Console.WriteLine("=== Read-back verification after save ===");
-                        foreach (PlcSoftware plc in plcs)
+                        Console.WriteLine("Compile reported errors; skipping project.Save(). Pass --save-on-error to save anyway.");
+                    }
+                    else
+                    {
+                        project.Save();
+                        Console.WriteLine("Project saved.");
+
+                        if (hasMutations)
                         {
-                            ListBlocks(plc.BlockGroup, "  ");
+                            Console.WriteLine("=== Read-back verification after save ===");
+                            ListBlocks(targetPlc.BlockGroup, "  ");
                         }
                     }
                 }
                 else
                 {
-                    Console.WriteLine("Dry run: no save performed.");
+                    Console.WriteLine("Dry run: no save performed. (Pass --write to save changes.)");
                 }
             }
             finally
@@ -405,6 +423,75 @@ namespace TiaOpennessController
             return result;
         }
 
+        private static PlcSoftware SelectTargetPlc(List<PlcSoftware> plcs, string plcName)
+        {
+            if (plcs.Count == 0)
+            {
+                throw new InvalidOperationException("No PlcSoftware found in project.");
+            }
+
+            if (string.IsNullOrWhiteSpace(plcName))
+            {
+                return plcs[0];
+            }
+
+            foreach (PlcSoftware plc in plcs)
+            {
+                if (string.Equals(plc.Name, plcName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return plc;
+                }
+            }
+
+            var names = new List<string>();
+            foreach (PlcSoftware plc in plcs) names.Add(plc.Name);
+            throw new InvalidOperationException($"PLC '{plcName}' not found. Available PLCs: {string.Join(", ", names)}");
+        }
+
+        private static PlcBlock FindBlockRecursive(PlcBlockGroup group, string blockName)
+        {
+            PlcBlock found = group.Blocks.Find(blockName);
+            if (found != null) return found;
+
+            foreach (PlcBlockGroup sub in group.Groups)
+            {
+                found = FindBlockRecursive(sub, blockName);
+                if (found != null) return found;
+            }
+            return null;
+        }
+
+        private static void ImportXmlBlock(PlcSoftware plc, string xmlFilePath, bool replaceLanguage)
+        {
+            if (replaceLanguage)
+            {
+                try
+                {
+                    var doc = new System.Xml.XmlDocument();
+                    doc.Load(xmlFilePath);
+                    var nameNode = doc.SelectSingleNode("/Document/*[starts-with(local-name(),'SW.Blocks.')]/AttributeList/Name");
+                    var langNode = doc.SelectSingleNode("/Document/*[starts-with(local-name(),'SW.Blocks.')]/AttributeList/ProgrammingLanguage");
+                    if (nameNode != null && !string.IsNullOrWhiteSpace(nameNode.InnerText))
+                    {
+                        PlcBlock existing = FindBlockRecursive(plc.BlockGroup, nameNode.InnerText.Trim());
+                        if (existing != null && langNode != null &&
+                            !string.Equals(existing.ProgrammingLanguage.ToString(), langNode.InnerText.Trim(), StringComparison.OrdinalIgnoreCase))
+                        {
+                            Console.WriteLine($"Deleting '{existing.Name}' ({existing.ProgrammingLanguage}) before importing {langNode.InnerText.Trim()} XML...");
+                            existing.Delete();
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"Warning: could not inspect XML metadata before import ({xmlFilePath}): {ex.Message}");
+                }
+            }
+
+            plc.BlockGroup.Blocks.Import(new FileInfo(xmlFilePath), ImportOptions.Override);
+            Console.WriteLine("Imported XML block: " + xmlFilePath);
+        }
+
         private static void InspectProject(List<PlcSoftware> plcs, string exportDir)
         {
             foreach (PlcSoftware plc in plcs)
@@ -421,10 +508,18 @@ namespace TiaOpennessController
 
                 if (!string.IsNullOrWhiteSpace(exportDir))
                 {
-                    Directory.CreateDirectory(exportDir);
-                    ExportBlocks(plc.BlockGroup, exportDir);
+                    string plcExportDir = plcs.Count > 1
+                        ? Path.Combine(exportDir, SanitizeFileName(plc.Name))
+                        : exportDir;
+                    Directory.CreateDirectory(plcExportDir);
+                    ExportBlocks(plc.BlockGroup, plcExportDir);
                 }
             }
+        }
+
+        private static string SanitizeFileName(string name)
+        {
+            return string.Join("_", name.Split(Path.GetInvalidFileNameChars()));
         }
 
         private static void ListTagTables(PlcTagTableGroup group, string indent)
@@ -434,7 +529,18 @@ namespace TiaOpennessController
                 Console.WriteLine(indent + "TagTable: " + table.Name + " (Tags: " + table.Tags.Count + ")");
                 foreach (PlcTag tag in table.Tags)
                 {
-                    string comment = tag.Comment != null && tag.Comment.Items.Count > 0 ? tag.Comment.Items[0].Text : "";
+                    string comment = "";
+                    if (tag.Comment != null)
+                    {
+                        foreach (var item in tag.Comment.Items)
+                        {
+                            if (!string.IsNullOrWhiteSpace(item.Text))
+                            {
+                                comment = item.Text;
+                                break;
+                            }
+                        }
+                    }
                     Console.WriteLine($"{indent}  Tag: {tag.Name} | {tag.DataTypeName} | {tag.LogicalAddress} | {comment}");
                 }
             }
@@ -473,9 +579,10 @@ namespace TiaOpennessController
 
         private static void ExportBlocks(PlcBlockGroup group, string exportDir)
         {
+            Directory.CreateDirectory(exportDir);
             foreach (PlcBlock block in group.Blocks)
             {
-                string safeName = string.Join("_", block.Name.Split(Path.GetInvalidFileNameChars()));
+                string safeName = SanitizeFileName(block.Name);
                 string outFile = Path.Combine(exportDir, safeName + ".xml");
                 try
                 {
@@ -490,7 +597,33 @@ namespace TiaOpennessController
             }
             foreach (PlcBlockGroup sub in group.Groups)
             {
-                ExportBlocks(sub, exportDir);
+                string subDir = Path.Combine(exportDir, SanitizeFileName(sub.Name));
+                ExportBlocks(sub, subDir);
+            }
+        }
+
+        private static bool HasUtf8Bom(byte[] bytes)
+        {
+            return bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF;
+        }
+
+        private static string ReadTextSafely(string filePath)
+        {
+            byte[] raw = File.ReadAllBytes(filePath);
+            if (HasUtf8Bom(raw))
+            {
+                return Encoding.UTF8.GetString(raw, 3, raw.Length - 3);
+            }
+
+            try
+            {
+                var strictUtf8 = new UTF8Encoding(false, true);
+                return strictUtf8.GetString(raw);
+            }
+            catch (DecoderFallbackException)
+            {
+                Console.WriteLine($"  Note: '{Path.GetFileName(filePath)}' is not UTF-8; decoding with system default code page.");
+                return Encoding.Default.GetString(raw);
             }
         }
 
@@ -499,21 +632,31 @@ namespace TiaOpennessController
             string[] files = Directory.GetFiles(importDir, "*.scl");
             Array.Sort(files, StringComparer.OrdinalIgnoreCase);
             UTF8Encoding utf8Bom = new UTF8Encoding(true);
+            string tempDir = Path.Combine(Path.GetTempPath(), "tia-openness-scl-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
 
-            foreach (string file in files)
+            try
             {
-                // Enforce UTF-8 with BOM so Chinese identifiers/comments never mojibake in TIA Portal
-                string text = File.ReadAllText(file, Encoding.UTF8);
-                File.WriteAllText(file, text, utf8Bom);
+                foreach (string file in files)
+                {
+                    // Stage a UTF-8 with BOM copy in tempDir so original .scl files are never mutated
+                    string text = ReadTextSafely(file);
+                    string fileName = Path.GetFileName(file);
+                    string stagedPath = Path.Combine(tempDir, fileName);
+                    File.WriteAllText(stagedPath, text, utf8Bom);
 
-                string fileName = Path.GetFileName(file);
-                PlcExternalSource existingSrc = plc.ExternalSourceGroup.ExternalSources.Find(fileName);
-                if (existingSrc != null) existingSrc.Delete();
+                    PlcExternalSource existingSrc = plc.ExternalSourceGroup.ExternalSources.Find(fileName);
+                    if (existingSrc != null) existingSrc.Delete();
 
-                PlcExternalSource src = plc.ExternalSourceGroup.ExternalSources.CreateFromFile(fileName, file);
-                Console.WriteLine("Added external source: " + fileName);
-                src.GenerateBlocksFromSource();
-                Console.WriteLine("Generated blocks from: " + fileName);
+                    PlcExternalSource src = plc.ExternalSourceGroup.ExternalSources.CreateFromFile(fileName, stagedPath);
+                    Console.WriteLine("Added external source: " + fileName);
+                    src.GenerateBlocksFromSource();
+                    Console.WriteLine("Generated blocks from: " + fileName);
+                }
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, true); } catch { }
             }
         }
 
@@ -550,7 +693,10 @@ namespace TiaOpennessController
         public bool Headless { get; private set; }
         public string ProjectPath { get; private set; }
         public string PublicApiPath { get; private set; }
+        public string PlcName { get; private set; }
         public bool DryRun { get; private set; }
+        public bool SaveOnError { get; private set; }
+        public bool ReplaceLanguage { get; private set; }
         public bool Inspect { get; private set; }
         public bool Compile { get; private set; }
         public string ExportDir { get; private set; }
@@ -566,6 +712,29 @@ namespace TiaOpennessController
             DeleteBlocks = new List<string>();
         }
 
+        public static void PrintUsage()
+        {
+            Console.WriteLine("TiaOpennessController - Siemens TIA Portal Openness CLI (V15-V21)");
+            Console.WriteLine();
+            Console.WriteLine("Options:");
+            Console.WriteLine("  --headless              Start TIA Portal without UI (if not attaching)");
+            Console.WriteLine("  --ui                    Start TIA Portal with UI (default)");
+            Console.WriteLine("  --project <path>        Path to .ap* TIA Portal project");
+            Console.WriteLine("  --api <dir>             Override Siemens.Engineering.dll PublicAPI directory");
+            Console.WriteLine("  --plc <name>            Target PlcSoftware name (defaults to first PLC)");
+            Console.WriteLine("  --inspect               Print devices, tag tables, blocks, and external sources");
+            Console.WriteLine("  --export <dir>          Export all PLC blocks as XML (with --inspect)");
+            Console.WriteLine("  --import <dir>          Import all *.scl files (staged as UTF-8 with BOM)");
+            Console.WriteLine("  --import-xml <file>     Import a single block XML file");
+            Console.WriteLine("  --import-xml-dir <dir>  Import all *.xml block files from directory");
+            Console.WriteLine("  --replace-language      Delete existing block if XML language differs before import");
+            Console.WriteLine("  --delete-block <name>   Delete block by name (searches subfolders recursively)");
+            Console.WriteLine("  --compile               Compile PlcSoftware after changes");
+            Console.WriteLine("  --write                 Save project (skipped if compile fails unless --save-on-error)");
+            Console.WriteLine("  --save-on-error         Allow project.Save() even when --compile reports errors");
+            Console.WriteLine("  -h, --help              Show this help message and exit");
+        }
+
         public static Options Parse(string[] args)
         {
             Options options = new Options();
@@ -575,16 +744,19 @@ namespace TiaOpennessController
                 if (arg == "--headless") options.Headless = true;
                 else if (arg == "--ui") options.Headless = false;
                 else if (arg == "--write") options.DryRun = false;
+                else if (arg == "--save-on-error") options.SaveOnError = true;
+                else if (arg == "--replace-language") options.ReplaceLanguage = true;
                 else if (arg == "--inspect") options.Inspect = true;
                 else if (arg == "--compile") options.Compile = true;
                 else if (arg == "--project" && i + 1 < args.Length) options.ProjectPath = args[++i];
                 else if (arg == "--api" && i + 1 < args.Length) options.PublicApiPath = args[++i];
+                else if (arg == "--plc" && i + 1 < args.Length) options.PlcName = args[++i];
                 else if (arg == "--export" && i + 1 < args.Length) options.ExportDir = args[++i];
                 else if (arg == "--import" && i + 1 < args.Length) options.ImportDir = args[++i];
                 else if (arg == "--import-xml" && i + 1 < args.Length) options.ImportXml = args[++i];
                 else if (arg == "--import-xml-dir" && i + 1 < args.Length) options.ImportXmlDir = args[++i];
                 else if (arg == "--delete-block" && i + 1 < args.Length) options.DeleteBlocks.Add(args[++i]);
-                else if (arg == "--help" || arg == "-h") { Environment.Exit(0); }
+                else if (arg == "--help" || arg == "-h") { PrintUsage(); Environment.Exit(0); }
                 else throw new ArgumentException("Unknown or incomplete argument: " + arg);
             }
             return options;
@@ -593,8 +765,10 @@ namespace TiaOpennessController
 }
 '@
 
-$csproj = $csprojTemplate.Replace("__PUBLIC_API__", $publicApi)
-$program = $programTemplate.Replace("__PUBLIC_API__", $publicApi)
+$publicApiXml = [System.Security.SecurityElement]::Escape($publicApi)
+$publicApiCs = $publicApi.Replace('"', '""')
+$csproj = $csprojTemplate.Replace("__PUBLIC_API__", $publicApiXml)
+$program = $programTemplate.Replace("__PUBLIC_API__", $publicApiCs)
 
 Set-Content -LiteralPath (Join-Path $target "$ProjectName.csproj") -Value $csproj -Encoding UTF8
 Set-Content -LiteralPath (Join-Path $target "Program.cs") -Value $program -Encoding UTF8

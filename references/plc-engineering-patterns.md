@@ -1,5 +1,29 @@
 # PLC & Factory I/O Engineering Patterns
 
+## 0. Human-Readable LAD Framework Selection (Choose One Per Block)
+
+Never improvise ad-hoc ladder logic. First check exported blocks from the target project and **follow its existing style** if one is already established. Otherwise, autonomously select **one** classic framework based on the project's requirements (never mix frameworks inside the same block):
+
+| Framework | Builder Helper | Best For | Key Pattern |
+| --- | --- | --- | --- |
+| **Start-Hold-Stop (启保停法)** | `build_start_hold_stop_step()` | Linear sequences (≤ 15 steps), teaching, maintenance clarity | `((PrevStep AND Cond) OR Step) AND NOT NextStep AND NOT Reset -> Coil(Step)` |
+| **Set/Reset (S/R 顺序法)** | `build_sr_step_transition()` | Branching, parallel, or converging flows with centralized reset | `Step AND Cond -> RCoil(Step) \|\| SCoil(NextStep)` |
+| **Step Number (步号法 + 防连跳)** | `build_anti_cascade_networks()` | Large sequences, step jump/resume, HMI step display | Latch `#CurrentStep`, isolate `TON` reset, compare `#CurrentStep == K` |
+
+### Standard 6-Section Block Layout
+Organize networks inside every FC/FB in this order:
+1. **Safety / Interlocks / Online Ready** (E-stop, startup all-zero guard)
+2. **Input Mapping & Debounce** (`%I` → meaningful symbols / DB)
+3. **Mode Selection & Homing** (Manual / Auto / Reset)
+4. **Sequence Logic** (strictly one chosen framework from the table above)
+5. **Output Drivers — Single-Write Rule** (`build_output_coil_network()`: drive each `%Q` in **one** network only, combining active steps with `OR` + safety interlock; avoid scattered `Set`/`Reset` on outputs)
+6. **Alarms / Timeouts / Diagnostics**
+
+### Readability Requirements
+- Fill **both `Title` and `Comment`** on every network (state what the step does, transition condition, and timeout fallback).
+- Split overly wide rungs using descriptive `Temp` Bool variables rather than multi-screen horizontal chains.
+- Call `render_text_preview(networks)` before importing into TIA Portal so a human can review the structure quickly.
+
 ## 1. Converting SCL `CASE` State Machines to Anti-Cascade LAD
 
 In SCL, `CASE "DB".Step OF ... END_CASE` executes **at most one branch per PLC scan**.

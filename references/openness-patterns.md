@@ -41,13 +41,14 @@ If `PLC_1` is currently online with PLCSIM or a physical PLC, `PlcExternalSource
 
 ## 5. SCL External Source Encoding (UTF-8 with BOM)
 
-TIA Portal reads `.scl` files using the system code page unless a UTF-8 BOM (`0xEF 0xBB 0xBF`) is present. Always re-encode `.scl` files with `new UTF8Encoding(true)` right before `plc.ExternalSourceGroup.ExternalSources.CreateFromFile(...)` and `src.GenerateBlocksFromSource()`.
+TIA Portal reads `.scl` files using the system code page unless a UTF-8 BOM (`0xEF 0xBB 0xBF`) is present. Never overwrite the user's original `.scl` file blindly with `Encoding.UTF8` (which corrupts GBK/GB2312 files). Instead, detect BOM first, decode strictly as UTF-8 (falling back to `Encoding.Default` if invalid), write a UTF-8 with BOM copy to a **temporary staging directory**, pass that staged path to `CreateFromFile(...)`, and clean up the temp folder in `finally`.
 
-## 6. LAD XML (`FlgNet/v4`) Import Rules
+## 6. LAD XML (`FlgNet`) Import & Version Rules
 
 - Check `<Culture>` in an exported block from the target project (e.g., `en-US` vs `zh-CN`). Every `<MultilingualTextItem>` in imported LAD XML must use an existing project culture.
-- When replacing an existing block of a **different programming language** (e.g., SCL -> LAD or LAD -> SCL), delete the existing block first (`plc.BlockGroup.Blocks.Find(name)?.Delete()`) before calling `Blocks.Import(..., ImportOptions.Override)` or `GenerateBlocksFromSource()`.
+- Match `<Engineering version="V..." />` and `FlgNet` schema version to your target TIA Portal version (commonly `FlgNet/v4` on V16–V21; earlier V15/V15.1 exports may use `v2`/`v3`—always confirm against an exported block from the target project).
+- When replacing an existing block of a **different programming language** (e.g., SCL -> LAD or LAD -> SCL), delete the existing block first (recursively searching subfolders via `FindBlockRecursive` or passing `--replace-language` to the controller) before calling `Blocks.Import(..., ImportOptions.Override)` or `GenerateBlocksFromSource()`.
 - In `NetworkBuilder` XML:
-  - `Move`, `Add`, `Sub` use `DisabledENO="true"` when they are the terminal instruction on a rung, and omit it when chaining `eno -> en`.
-  - `TON` uses `<Instance Scope="GlobalVariable" ...><Component Name="DBName" /><Component Name="MemberName" /></Instance>` and `<OpenCon UId="..." />` for unused `ET`.
+  - `Move`, `Add`, `Sub`, `Mul`, `Div` use `DisabledENO="true"` when they are the terminal instruction on a rung, and omit it when chaining `eno -> en`.
+  - `TON`/`TOF` use `<Instance Scope="GlobalVariable" ...><Component Name="DBName" /><Component Name="MemberName" /></Instance>` for global DB timers, or `Scope="LocalVariable"` for FB multi-instance timers, with `<OpenCon UId="..." />` for unused `ET`.
   - `Contact` negation uses `<Negated Name="operand" />`.
