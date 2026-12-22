@@ -11,7 +11,7 @@
 
 - **全盘符 + 注册表自动探测**：不再写死 `C:\Program Files`，自动扫描所有本地盘符（如 `D:\Portal\Portal V18`、`D:\Portalv21\Portal V21`）及注册表定位 `Siemens.Engineering.dll`。
 - **智能附加（Attach）已开博途**：优先通过 `TiaPortal.GetProcesses()` 附加到桌面已打开的目标项目，操作完成后不会误关你的博途窗口。
-- **开箱即用 CLI 控制器**：内置 `--inspect`（读取设备、全量变量表、块列表）、`--export`（保留子组目录）、`--plc`（多 PLC 选择）、`--import`（**临时目录转 UTF-8 with BOM**，不改坏原 `.scl` 文件）、`--import-xml` / `--import-xml-dir`、`--replace-language`（跨语言自动先删后导）、`--delete-block`（递归查找子组）、`--compile`、`--write`（编译报错默认不保存，可用 `--save-on-error` 覆盖）、`--help` 与保存后回读确认。
+- **开箱即用 CLI 控制器**：内置 `--inspect`（读取设备、全量变量表、块列表）、`--inspect-hw` / `--hw-json <file>`（导出硬件 MLFB、IO 地址段、IP/子网/PROFINET 名称与伺服工艺对象 TO 清单）、`--export`（保留子组目录）、`--plc`（多 PLC 选择）、`--import`（**临时目录转 UTF-8 with BOM**，不改坏原 `.scl` 文件）、`--import-xml` / `--import-xml-dir`、`--replace-language`（跨语言自动先删后导）、`--delete-block`（递归查找子组）、`--compile`、`--write`（编译报错默认不保存，可用 `--save-on-error` 覆盖）、`--help` 与保存后回读确认。
 - **可复用 LAD 梯形图生成器**（`scripts/lad_builder.py`）：支持 AI 根据项目自主选择 **启保停法**（`build_start_hold_stop_step`）、**S/R 顺序法**（`build_sr_step_transition`）或 **步号防连跳法**（`build_anti_cascade_networks`），内置 **单一写点输出模板**（`build_output_coil_network`）、网络注释、`render_text_preview` 导入前可读预览、`build_interface_xml`、`build_fc_xml`、`build_fb_xml` 及 XML/连线引用校验（`validate_block_xml`）。
 - **Factory I/O 实战经验库**（`references/plc-engineering-patterns.md`）：沉淀反光板光电常闭极性、上电全 0 联机自锁、生成器 `300ms` 单托盘限幅、桁架闭环互锁及堆垛机回原点（`55`）等规范。
 

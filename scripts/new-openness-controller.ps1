@@ -321,6 +321,11 @@ namespace TiaOpennessController
                     InspectProject(plcs, options.ExportDir);
                 }
 
+                if (options.InspectHw || !string.IsNullOrWhiteSpace(options.HwJsonPath))
+                {
+                    InspectHardware(project, plcs, options.HwJsonPath);
+                }
+
                 PlcSoftware targetPlc = hasMutations ? SelectTargetPlc(plcs, options.PlcName) : null;
 
                 if (options.DeleteBlocks.Count > 0)
@@ -686,6 +691,254 @@ namespace TiaOpennessController
                 }
             }
         }
+
+        private static string TryGetAttr(IEngineeringObject obj, string attrName)
+        {
+            if (obj == null) return null;
+            try
+            {
+                object val = obj.GetAttribute(attrName);
+                return val != null ? val.ToString() : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string JsonStr(string s)
+        {
+            if (s == null) return "null";
+            var sb = new StringBuilder(s.Length + 2);
+            sb.Append('"');
+            foreach (char c in s)
+            {
+                switch (c)
+                {
+                    case '"': sb.Append("\\\""); break;
+                    case '\\': sb.Append("\\\\"); break;
+                    case '\b': sb.Append("\\b"); break;
+                    case '\f': sb.Append("\\f"); break;
+                    case '\n': sb.Append("\\n"); break;
+                    case '\r': sb.Append("\\r"); break;
+                    case '\t': sb.Append("\\t"); break;
+                    default:
+                        if (c < 32) sb.Append("\\u").Append(((int)c).ToString("x4"));
+                        else sb.Append(c);
+                        break;
+                }
+            }
+            sb.Append('"');
+            return sb.ToString();
+        }
+
+        private static void InspectHardware(Project project, List<PlcSoftware> plcs, string hwJsonPath)
+        {
+            Console.WriteLine("=== Hardware & Network Inventory ===");
+            var json = new StringBuilder();
+            json.AppendLine("{");
+            json.AppendLine($"  \"project\": {JsonStr(project.Name)},");
+            json.AppendLine("  \"devices\": [");
+
+            for (int d = 0; d < project.Devices.Count; d++)
+            {
+                Device device = project.Devices[d];
+                string devType = TryGetAttr(device, "TypeIdentifier") ?? "";
+                Console.WriteLine($"Device: {device.Name} | Type={devType}");
+
+                json.AppendLine("    {");
+                json.AppendLine($"      \"name\": {JsonStr(device.Name)},");
+                json.AppendLine($"      \"typeIdentifier\": {JsonStr(devType)},");
+                json.AppendLine("      \"items\": [");
+                var itemJsons = new List<string>();
+                InspectDeviceItems(device.DeviceItems, "  ", itemJsons);
+                for (int i = 0; i < itemJsons.Count; i++)
+                {
+                    json.Append(itemJsons[i]);
+                    json.AppendLine(i + 1 < itemJsons.Count ? "," : "");
+                }
+                json.AppendLine("      ]");
+                json.Append("    }");
+                json.AppendLine(d + 1 < project.Devices.Count ? "," : "");
+            }
+            json.AppendLine("  ],");
+
+            Console.WriteLine("=== Technology Objects (Axes / Servos) ===");
+            json.AppendLine("  \"plcs\": [");
+            for (int p = 0; p < plcs.Count; p++)
+            {
+                PlcSoftware plc = plcs[p];
+                Console.WriteLine($"PLC: {plc.Name}");
+                var toJsons = new List<string>();
+                InspectTechnologicalObjects(plc, "  ", toJsons);
+
+                json.AppendLine("    {");
+                json.AppendLine($"      \"name\": {JsonStr(plc.Name)},");
+                json.AppendLine("      \"technologicalObjects\": [");
+                for (int t = 0; t < toJsons.Count; t++)
+                {
+                    json.Append(toJsons[t]);
+                    json.AppendLine(t + 1 < toJsons.Count ? "," : "");
+                }
+                json.AppendLine("      ]");
+                json.Append("    }");
+                json.AppendLine(p + 1 < plcs.Count ? "," : "");
+            }
+            json.AppendLine("  ]");
+            json.AppendLine("}");
+
+            if (!string.IsNullOrWhiteSpace(hwJsonPath))
+            {
+                string dir = Path.GetDirectoryName(Path.GetFullPath(hwJsonPath));
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                File.WriteAllText(hwJsonPath, json.ToString(), new UTF8Encoding(false));
+                Console.WriteLine("Exported hardware inventory JSON: " + hwJsonPath);
+            }
+        }
+
+        private static void InspectDeviceItems(DeviceItemComposition items, string indent, List<string> itemJsons)
+        {
+            if (items == null) return;
+            foreach (DeviceItem item in items)
+            {
+                string typeId = TryGetAttr(item, "TypeIdentifier") ?? "";
+                string cls = item.Classification.ToString();
+                int pos = item.PositionNumber;
+                string pnName = TryGetAttr(item, "PnDeviceName");
+
+                var addrSummaries = new List<string>();
+                var addrJsons = new List<string>();
+                try
+                {
+                    if (item.Addresses != null)
+                    {
+                        foreach (Address addr in item.Addresses)
+                        {
+                            string ioType = addr.IoType.ToString();
+                            int start = addr.StartAddress;
+                            int len = addr.Length;
+                            addrSummaries.Add($"{ioType}:{start}..{start + Math.Max(0, len - 1)}");
+                            addrJsons.Add($"{{\"ioType\":{JsonStr(ioType)},\"start\":{start},\"length\":{len}}}");
+                        }
+                    }
+                }
+                catch { }
+
+                var netSummaries = new List<string>();
+                var netJsons = new List<string>();
+                try
+                {
+                    NetworkInterface ni = item.GetService<NetworkInterface>();
+                    if (ni != null && ni.Nodes != null)
+                    {
+                        foreach (Node node in ni.Nodes)
+                        {
+                            string ip = TryGetAttr(node, "Address") ?? "";
+                            string mask = TryGetAttr(node, "SubnetMask") ?? "";
+                            string subnet = node.ConnectedSubnet != null ? node.ConnectedSubnet.Name : "";
+                            if (!string.IsNullOrEmpty(ip) || !string.IsNullOrEmpty(subnet))
+                            {
+                                netSummaries.Add($"IP={ip}/{mask} Subnet={subnet}");
+                                netJsons.Add($"{{\"ip\":{JsonStr(ip)},\"subnetMask\":{JsonStr(mask)},\"subnet\":{JsonStr(subnet)}}}");
+                            }
+                        }
+                    }
+                }
+                catch { }
+
+                var line = new StringBuilder();
+                line.Append($"{indent}Item: {item.Name} | Class={cls} | Pos={pos}");
+                if (!string.IsNullOrEmpty(typeId)) line.Append($" | Type={typeId}");
+                if (!string.IsNullOrEmpty(pnName)) line.Append($" | PN={pnName}");
+                if (addrSummaries.Count > 0) line.Append($" | Addr=[{string.Join(", ", addrSummaries)}]");
+                if (netSummaries.Count > 0) line.Append($" | Net=[{string.Join("; ", netSummaries)}]");
+                Console.WriteLine(line.ToString());
+
+                itemJsons.Add(
+                    "        {" +
+                    $"\"name\":{JsonStr(item.Name)}," +
+                    $"\"classification\":{JsonStr(cls)}," +
+                    $"\"position\":{pos}," +
+                    $"\"typeIdentifier\":{JsonStr(typeId)}," +
+                    $"\"pnDeviceName\":{JsonStr(pnName)}," +
+                    $"\"addresses\":[{string.Join(",", addrJsons)}]," +
+                    $"\"networkNodes\":[{string.Join(",", netJsons)}]" +
+                    "}"
+                );
+
+                if (item.DeviceItems != null && item.DeviceItems.Count > 0)
+                {
+                    InspectDeviceItems(item.DeviceItems, indent + "  ", itemJsons);
+                }
+            }
+        }
+
+        private static void InspectTechnologicalObjects(PlcSoftware plc, string indent, List<string> toJsons)
+        {
+            try
+            {
+                PropertyInfo prop = plc.GetType().GetProperty("TechnologicalObjectGroup");
+                object toGroup = prop != null ? prop.GetValue(plc, null) : null;
+                if (toGroup == null)
+                {
+                    Console.WriteLine(indent + "(No TechnologicalObjectGroup exposed on this PLC/version)");
+                    return;
+                }
+                WalkTechnologicalObjectGroup(toGroup, indent, "", toJsons);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"{indent}(Skipped TechnologicalObjects: {ex.Message})");
+            }
+        }
+
+        private static void WalkTechnologicalObjectGroup(object group, string indent, string pathPrefix, List<string> toJsons)
+        {
+            Type gType = group.GetType();
+            PropertyInfo objsProp = gType.GetProperty("TechnologicalObjects");
+            if (objsProp != null)
+            {
+                var objs = objsProp.GetValue(group, null) as System.Collections.IEnumerable;
+                if (objs != null)
+                {
+                    foreach (object toObj in objs)
+                    {
+                        if (toObj == null) continue;
+                        IEngineeringObject eng = toObj as IEngineeringObject;
+                        string name = TryGetAttr(eng, "Name") ?? toObj.ToString();
+                        string number = TryGetAttr(eng, "Number") ?? "";
+                        string toType = TryGetAttr(eng, "TOType") ?? toObj.GetType().Name;
+                        string fullPath = string.IsNullOrEmpty(pathPrefix) ? name : pathPrefix + "/" + name;
+                        Console.WriteLine($"{indent}TO: {fullPath} | Number={number} | Type={toType}");
+                        toJsons.Add(
+                            "        {" +
+                            $"\"name\":{JsonStr(name)}," +
+                            $"\"group\":{JsonStr(pathPrefix)}," +
+                            $"\"number\":{JsonStr(number)}," +
+                            $"\"type\":{JsonStr(toType)}" +
+                            "}"
+                        );
+                    }
+                }
+            }
+
+            PropertyInfo groupsProp = gType.GetProperty("Groups");
+            if (groupsProp != null)
+            {
+                var subGroups = groupsProp.GetValue(group, null) as System.Collections.IEnumerable;
+                if (subGroups != null)
+                {
+                    foreach (object sub in subGroups)
+                    {
+                        if (sub == null) continue;
+                        string subName = TryGetAttr(sub as IEngineeringObject, "Name") ?? "Group";
+                        string subPath = string.IsNullOrEmpty(pathPrefix) ? subName : pathPrefix + "/" + subName;
+                        Console.WriteLine($"{indent}TOGroup: {subName}");
+                        WalkTechnologicalObjectGroup(sub, indent + "  ", subPath, toJsons);
+                    }
+                }
+            }
+        }
     }
 
     internal sealed class Options
@@ -698,6 +951,8 @@ namespace TiaOpennessController
         public bool SaveOnError { get; private set; }
         public bool ReplaceLanguage { get; private set; }
         public bool Inspect { get; private set; }
+        public bool InspectHw { get; private set; }
+        public string HwJsonPath { get; private set; }
         public bool Compile { get; private set; }
         public string ExportDir { get; private set; }
         public string ImportDir { get; private set; }
@@ -723,6 +978,8 @@ namespace TiaOpennessController
             Console.WriteLine("  --api <dir>             Override Siemens.Engineering.dll PublicAPI directory");
             Console.WriteLine("  --plc <name>            Target PlcSoftware name (defaults to first PLC)");
             Console.WriteLine("  --inspect               Print devices, tag tables, blocks, and external sources");
+            Console.WriteLine("  --inspect-hw            Print hardware, MLFB, IO addresses, IP/subnet, and TO axes");
+            Console.WriteLine("  --hw-json <file>        Export hardware & TO inventory as JSON (implies --inspect-hw)");
             Console.WriteLine("  --export <dir>          Export all PLC blocks as XML (with --inspect)");
             Console.WriteLine("  --import <dir>          Import all *.scl files (staged as UTF-8 with BOM)");
             Console.WriteLine("  --import-xml <file>     Import a single block XML file");
@@ -747,10 +1004,12 @@ namespace TiaOpennessController
                 else if (arg == "--save-on-error") options.SaveOnError = true;
                 else if (arg == "--replace-language") options.ReplaceLanguage = true;
                 else if (arg == "--inspect") options.Inspect = true;
+                else if (arg == "--inspect-hw") options.InspectHw = true;
                 else if (arg == "--compile") options.Compile = true;
                 else if (arg == "--project" && i + 1 < args.Length) options.ProjectPath = args[++i];
                 else if (arg == "--api" && i + 1 < args.Length) options.PublicApiPath = args[++i];
                 else if (arg == "--plc" && i + 1 < args.Length) options.PlcName = args[++i];
+                else if (arg == "--hw-json" && i + 1 < args.Length) options.HwJsonPath = args[++i];
                 else if (arg == "--export" && i + 1 < args.Length) options.ExportDir = args[++i];
                 else if (arg == "--import" && i + 1 < args.Length) options.ImportDir = args[++i];
                 else if (arg == "--import-xml" && i + 1 < args.Length) options.ImportXml = args[++i];
